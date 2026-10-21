@@ -4490,7 +4490,11 @@ where
         let mut live_body = None;
         let req = if let Some((engine, selection)) = middleware_engine.zip(middleware_selection) {
             let (chain, generation) = selection.map_err(&capture_error)?;
-            if generation != generation_guard.captured_generation() {
+            // A reload since the last check may readmit this relay to `generation`.
+            if generation != generation_guard.captured_generation()
+                && (generation_guard.is_stale()
+                    || generation != generation_guard.captured_generation())
+            {
                 return Ok(());
             }
             let runner = engine.middleware_runner().map_err(&capture_error)?;
