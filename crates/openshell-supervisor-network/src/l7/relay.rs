@@ -168,7 +168,7 @@ fn scoped_context_for_request(
     Some(scoped)
 }
 
-fn credential_generation_guard(
+pub(crate) fn credential_generation_guard(
     ctx: &L7EvalContext,
 ) -> Option<crate::l7::rest::CredentialGenerationGuard<'_>> {
     Some(
@@ -270,7 +270,7 @@ pub(crate) async fn prepare_inspected_request(
     Ok((req, scoped, injected))
 }
 
-fn request_authority_matches_endpoint(
+pub(crate) fn request_authority_matches_endpoint(
     request: &crate::l7::provider::L7Request,
     ctx: &L7EvalContext,
 ) -> bool {
@@ -2258,7 +2258,7 @@ pub(crate) fn select_l7_config_for_path<'a>(
     openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
 }
 
-fn emit_l7_request_log(
+pub(crate) fn emit_l7_request_log(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
