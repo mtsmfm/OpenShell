@@ -171,7 +171,7 @@ fn scoped_context_for_request(
     Some(scoped)
 }
 
-fn credential_generation_guard(
+pub(crate) fn credential_generation_guard(
     ctx: &L7EvalContext,
 ) -> Option<crate::l7::rest::CredentialGenerationGuard<'_>> {
     Some(
@@ -275,7 +275,7 @@ pub(crate) async fn prepare_inspected_request(
     Ok((req, scoped, injected))
 }
 
-fn request_authority_matches_endpoint(
+pub(crate) fn request_authority_matches_endpoint(
     request: &crate::l7::provider::L7Request,
     ctx: &L7EvalContext,
 ) -> bool {
@@ -2302,7 +2302,7 @@ fn l7_rejection_rule(ctx: &L7EvalContext, rule_type: &str) -> FirewallRule {
     FirewallRule::new(&ctx.policy_name, rule_type)
 }
 
-fn emit_l7_request_log(
+pub(crate) fn emit_l7_request_log(
     ctx: &L7EvalContext,
     action: &str,
     redacted_target: &str,
