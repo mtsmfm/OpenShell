@@ -374,13 +374,16 @@ async fn admit(parts: &http::request::Parts, shared: &Shared<'_>) -> Result<Admi
     }
 
     let request_id = uuid::Uuid::new_v4().to_string();
-    let (req, scoped) = prepare_inspected_request(
+    // The injected headers are for re-applying a grant after middleware
+    // rewrites the request; HTTP/2 is offered only without middleware.
+    let (req, scoped, _injected) = prepare_inspected_request(
         req,
         ctx,
         shared.engine,
         config,
         &request_info,
         &request_id,
+        None,
         None,
     )
     .await
@@ -430,7 +433,7 @@ async fn credential_refusal(
     method: &str,
     error: &secrets::UnresolvedPlaceholderError,
 ) -> Refusal {
-    let _ = reject_credential_resolution(&mut tokio::io::sink(), ctx, method, error).await;
+    let _ = reject_credential_resolution(&mut tokio::io::sink(), ctx, method, error, None).await;
     if error.is_endpoint_mismatch() {
         Refusal::json(
             StatusCode::FORBIDDEN,
@@ -631,7 +634,12 @@ mod tests {
         tls_connect_upstream_alpn, tls_terminate_client_alpn,
     };
     use crate::opa::{NetworkInput, OpaEngine};
-    use openshell_core::secrets::SecretResolver;
+    use openshell_core::proto::{
+        ProviderProfileCredential, StaticCredentialBinding, StaticCredentialEndpointBinding,
+    };
+    use openshell_core::provider_credentials::{
+        ProviderCredentialState, STATIC_CREDENTIAL_METADATA_PREFIX,
+    };
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -724,21 +732,62 @@ network_policies:
             .unwrap();
         let config = crate::l7::parse_l7_config(&endpoint_config.unwrap()).unwrap();
 
-        let (child_env, resolver) = SecretResolver::from_provider_env(
+        // A bearer token and a secret in its own header (iwato-modal places
+        // both in headers); a credential resolves only where it is placed.
+        let placed = |key: &str, auth_style: &str, header_name: &str| {
+            (
+                format!("{STATIC_CREDENTIAL_METADATA_PREFIX}{key}"),
+                ProviderProfileCredential {
+                    env_vars: vec![key.to_string()],
+                    auth_style: auth_style.to_string(),
+                    header_name: header_name.to_string(),
+                    ..Default::default()
+                },
+            )
+        };
+        let bound = |key: &str| {
+            (
+                key.to_string(),
+                StaticCredentialBinding {
+                    endpoints: vec![StaticCredentialEndpointBinding {
+                        host: HOST.to_string(),
+                        port: 443,
+                        path: "/**".to_string(),
+                    }],
+                    credential_identity: format!("provider:{key}"),
+                    workload_credential_handle: String::new(),
+                },
+            )
+        };
+        let state = ProviderCredentialState::from_bound_environment(
+            1,
             [
                 ("TOKEN".to_string(), "real-token".to_string()),
                 ("MODAL_SECRET".to_string(), "real-secret".to_string()),
             ]
             .into_iter()
             .collect(),
-        );
+            std::collections::HashMap::new(),
+            [
+                placed("TOKEN", "bearer", "Authorization"),
+                placed("MODAL_SECRET", "header", "x-modal-token-secret"),
+            ]
+            .into_iter()
+            .collect(),
+            [bound("TOKEN"), bound("MODAL_SECRET")]
+                .into_iter()
+                .collect(),
+            Vec::new(),
+        )
+        .unwrap();
+        let child_env = state.snapshot().child_env.clone();
         let ctx = L7EvalContext {
             host: HOST.into(),
             port: 443,
             request_default_port: Some(443),
             policy_name: "rest_api".into(),
             binary_path: "/usr/bin/curl".into(),
-            secret_resolver: resolver.map(Arc::new),
+            secret_resolver: state.resolver_for_endpoint(HOST, 443, "/"),
             ..Default::default()
         };
 
@@ -1110,7 +1159,7 @@ network_policies:
             .uri(format!("https://{HOST}/grpc.Service/Call"))
             .header("content-type", "application/grpc")
             .header("te", "trailers")
-            .header("x-modal-token-id", f.token.as_str())
+            .header("x-modal-token-secret", f.secret.as_str())
             .body(())
             .unwrap();
         let message = b"\x00\x00\x00\x00\x05hello";
@@ -1120,7 +1169,7 @@ network_policies:
         let trailers = trailers.expect("grpc trailers");
         assert_eq!(trailers["grpc-status"], "0");
         let seen = next_seen(&mut f).await;
-        assert_eq!(seen.header("x-modal-token-id"), Some("real-token"));
+        assert_eq!(seen.header("x-modal-token-secret"), Some("real-secret"));
         assert_eq!(seen.header("te"), Some("trailers"));
         assert_eq!(seen.body, message);
     }
