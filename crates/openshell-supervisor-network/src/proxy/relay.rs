@@ -399,10 +399,7 @@ where
                     &evaluator,
                     context.request,
                 ) => result,
-                () = generation_guard.wait_until_stale() => {
-                    emit_stale_relay_close(context.request, &generation_guard);
-                    Ok(())
-                }
+                () = close_stale_http_relay(context.request, &generation_guard) => Ok(())
             }
         }
         PreparedHttpPolicy::Passthrough { .. } => {
@@ -809,6 +806,19 @@ network_policies:
         Some(request)
     }
 
+    async fn read_response_head(caller: &mut tokio::io::DuplexStream) -> Option<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0; 1];
+            if caller.read_exact(&mut byte).await.is_err() {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        Some(head)
+    }
+
     /// Stream a chunked response through an established relay while the
     /// policy reloads to `reloaded`. Returns the bytes the client received
     /// after the reload, and whether a second request on the same
@@ -867,8 +877,11 @@ network_policies:
         let receive = async {
             let request = b"GET /stream HTTP/1.1\r\nHost: example.com\r\n\r\n";
             caller.write_all(request).await.unwrap();
-            let mut received = vec![0; head.len() + first.len()];
+            // An inspected relay adds headers (X-OpenShell-Request-ID).
+            read_response_head(&mut caller).await.unwrap();
+            let mut received = vec![0; first.len()];
             caller.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, first);
             engine.reload(POLICY_REGO, reloaded).unwrap();
             // Let the relay observe the new generation before more bytes arrive.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -882,11 +895,14 @@ network_policies:
                 }
             }
             after.truncate(read);
-            let mut response = vec![0; second.len()];
+            let mut body = [0; 2];
             let answered = read == rest.len()
                 && caller.write_all(request).await.is_ok()
-                && caller.read_exact(&mut response).await.is_ok()
-                && response == second;
+                && read_response_head(&mut caller)
+                    .await
+                    .is_some_and(|head| head.starts_with(b"HTTP/1.1 200 OK\r\n"))
+                && caller.read_exact(&mut body).await.is_ok()
+                && &body == b"ok";
             drop(caller);
             (after, answered)
         };
