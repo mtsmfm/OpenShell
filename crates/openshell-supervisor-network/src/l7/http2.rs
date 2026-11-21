@@ -38,18 +38,21 @@ const MAX_CONCURRENT_STREAMS: u32 = 100;
 const MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
 /// The `host:port` destinations that opt in to HTTP/2, comma-separated, fixed
-/// when the supervisor is built (`OPENSHELL_HTTP2_ENDPOINTS`). Unset or empty:
+/// when the supervisor is built (`OPENSHELL_HTTP2_ENDPOINTS`). A host may be a
+/// pattern as in policy endpoints (`*` within one label). Unset or empty:
 /// every tunnel negotiates HTTP/1.1 only.
 pub const HTTP2_ENDPOINTS: &str = match option_env!("OPENSHELL_HTTP2_ENDPOINTS") {
     Some(list) => list,
     None => "",
 };
 
-/// Whether `host:port` is listed in `opted_in` (see [`HTTP2_ENDPOINTS`]).
+/// Whether `host:port` is listed in `opted_in` (see [`HTTP2_ENDPOINTS`]). An
+/// invalid pattern opts nothing in.
 pub fn endpoint_opted_in(opted_in: &str, host: &str, port: u16) -> bool {
     opted_in.split(',').any(|entry| {
         entry.trim().rsplit_once(':').is_some_and(|(h, p)| {
-            h.eq_ignore_ascii_case(host) && p.parse::<u16>().is_ok_and(|p| p == port)
+            p.parse::<u16>().is_ok_and(|p| p == port)
+                && openshell_core::host_pattern::host_matches(h, host).unwrap_or(false)
         })
     })
 }
@@ -629,6 +632,19 @@ fn carries_marker(tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt_in_list_takes_host_patterns() {
+        let list = "api.modal.com:443, input-plane.*.modal.com:443";
+        assert!(endpoint_opted_in(list, "API.modal.com", 443));
+        assert!(endpoint_opted_in(list, "input-plane.us-east.modal.com", 443));
+        assert!(endpoint_opted_in(list, "input-plane.us-west.modal.com", 443));
+        assert!(!endpoint_opted_in(list, "input-plane.us-east.modal.com", 8443));
+        assert!(!endpoint_opted_in(list, "input-plane.a.b.modal.com", 443));
+        assert!(!endpoint_opted_in(list, "evil.modal.com", 443));
+        assert!(!endpoint_opted_in("api.modal.com", "api.modal.com", 443));
+        assert!(!endpoint_opted_in("", "api.modal.com", 443));
+    }
     use crate::l7::tls::{
         CertCache, ProxyTlsState, SandboxCa, build_upstream_client_config,
         tls_connect_upstream_alpn, tls_terminate_client_alpn,
