@@ -3,6 +3,8 @@
 
 //! YAML runtime adapter. Backend selection belongs to supervisor composition.
 
+use std::sync::Arc;
+
 use miette::Result;
 use openshell_core::proto::SandboxPolicy;
 use openshell_policy_runtime_interface::{
@@ -104,6 +106,20 @@ impl PolicyBackend for OpaEngine {
     }
     fn tunnel_engine(&self, expected: u64) -> Result<TunnelPolicyEngine> {
         self.clone_engine_for_tunnel(expected)
+    }
+    fn relay_generation_guard(
+        self: Arc<Self>,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<PolicyGenerationGuard> {
+        OpaEngine::relay_generation_guard(&self, expected, input)
+    }
+    fn relay_tunnel_engine(
+        self: Arc<Self>,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<TunnelPolicyEngine> {
+        self.clone_engine_for_relay(expected, input)
     }
     fn effective_filesystem(
         &self,

@@ -477,8 +477,8 @@ Set `allow_uninspected_credentials: true` to relay binary frames anyway. Set
 placeholders that must be resolved. This explicitly authorizes WebSocket text
 rewriting for ordinary static credentials, including credentials with HTTP placement metadata.
 
-When new network rules take effect, OpenShell closes open WebSocket connections,
-so the client must reconnect. The client might receive close code `1012`, or the
+When new network rules change the rules that admit an open WebSocket
+connection, OpenShell closes it, so the client must reconnect. The client might receive close code `1012`, or the
 connection might close without a close frame.
 
 ### Allow GraphQL Operations

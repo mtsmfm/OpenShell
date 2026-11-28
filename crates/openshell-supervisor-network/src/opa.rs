@@ -16,7 +16,8 @@ use crate::policy_data::{
     endpoint_policy_value, normalize_endpoint_protocols, normalize_l7_policy_rule_aliases,
 };
 use crate::policy_types::{
-    EndpointConfig, MiddlewareConfig, MiddlewareEndpointSelector, generation_guard_for,
+    EndpointConfig, MiddlewareConfig, MiddlewareEndpointSelector, RelayReadmission,
+    generation_guard_for,
 };
 use crate::policy_validation::{
     redacted_policy_violation_category, render_bounded_validation_diagnostics,
@@ -41,7 +42,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{debug, info};
 
 mod raw_schema;
 
@@ -170,6 +171,8 @@ pub struct OpaEngine {
     binary_identity_required: bool,
     generation: Arc<AtomicU64>,
     middleware_runner: RwLock<ChainRunner>,
+    /// Incremented whenever the middleware registry is replaced.
+    middleware_epoch: AtomicU64,
     websocket_assembly_budget: crate::l7::websocket::WebSocketAssemblyBudget,
     generation_tx: watch::Sender<u64>,
     fail_closed_reason: RwLock<Option<String>>,
@@ -193,13 +196,94 @@ pub(crate) fn test_opa_query_count() -> u64 {
     TEST_OPA_QUERY_COUNT.load(Ordering::SeqCst)
 }
 
+/// Connection-level policy result for one relay identity.
+///
+/// A reload leaves a relay usable only when every part of this result is
+/// unchanged: the L4 action, the matched endpoints and their configuration
+/// (TLS, L7 protocol and rules, allowed IPs, credentials), credential guards,
+/// and the middleware configuration and registry.
+#[derive(Debug, PartialEq)]
+struct RelayAdmission {
+    authorization: regorus::Value,
+    credential_guards: regorus::Value,
+    middlewares: regorus::Value,
+    middleware_epoch: u64,
+}
+
+/// State that lets an established relay follow a policy reload that does not
+/// change its admission.
+struct OpaRelayReadmission {
+    policy: Arc<OpaEngine>,
+    input: NetworkInput,
+    admission: RelayAdmission,
+    /// Per-tunnel evaluator replaced with the readmitting generation's engine.
+    tunnel_engine: Option<Arc<Mutex<regorus::Engine>>>,
+    /// Set once readmission fails; a revoked relay never becomes current again.
+    revoked: Mutex<bool>,
+}
+
+impl std::fmt::Debug for OpaRelayReadmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpaRelayReadmission")
+            .field("host", &self.input.host)
+            .field("port", &self.input.port)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelayReadmission for OpaRelayReadmission {
+    fn readmit(&self, captured_generation: &AtomicU64) -> bool {
+        // Serialize readmission so the evaluator and the captured generation
+        // always move together.
+        let Ok(mut revoked) = self.revoked.lock() else {
+            return false;
+        };
+        if *revoked {
+            return false;
+        }
+        let captured = captured_generation.load(Ordering::Acquire);
+        let readmitted = self
+            .policy
+            .readmit_relay(
+                &self.input,
+                &self.admission,
+                captured,
+                self.tunnel_engine.is_some(),
+            )
+            .unwrap_or_default();
+        let Some((generation, engine)) = readmitted else {
+            *revoked = true;
+            return false;
+        };
+        if let (Some(slot), Some(engine)) = (&self.tunnel_engine, engine) {
+            let Ok(mut slot) = slot.lock() else {
+                *revoked = true;
+                return false;
+            };
+            *slot = engine;
+        }
+        captured_generation.store(generation, Ordering::Release);
+        if generation != captured {
+            debug!(
+                host = %self.input.host,
+                port = self.input.port,
+                previous_generation = captured,
+                generation,
+                "Relay readmitted after policy reload"
+            );
+        }
+        true
+    }
+}
+
 /// The Rego evaluator of a YAML sandbox's per-tunnel policy engine.
 ///
 /// Holds a clone of the engine's compiled policy, so a tunnel evaluates
 /// without contending for the engine lock. The owning
-/// [`TunnelPolicyEngine`] checks staleness before calling it.
+/// [`TunnelPolicyEngine`] checks staleness before calling it. A readmitted
+/// relay's evaluator is replaced with the new generation's.
 pub(crate) struct RegoTunnelEvaluator {
-    engine: Mutex<regorus::Engine>,
+    engine: Arc<Mutex<regorus::Engine>>,
 }
 
 impl RegoTunnelEvaluator {
@@ -305,6 +389,7 @@ impl OpaEngine {
             binary_identity_required,
             generation,
             middleware_runner: RwLock::new(ChainRunner::default()),
+            middleware_epoch: AtomicU64::new(0),
             websocket_assembly_budget: crate::l7::websocket::WebSocketAssemblyBudget::default(),
             generation_tx,
             fail_closed_reason: RwLock::new(None),
@@ -807,6 +892,7 @@ impl OpaEngine {
         *engine = new_engine;
         if let Some(new_runner) = new_runner {
             *runner = new_runner;
+            self.middleware_epoch.fetch_add(1, Ordering::AcqRel);
         }
         *fail_closed_reason = None;
         self.generation_guard(generation)
@@ -900,6 +986,7 @@ impl OpaEngine {
             .write()
             .map_err(|_| miette::miette!("middleware runner lock poisoned"))?;
         *runner = runner.with_replacement_registry(registry);
+        self.middleware_epoch.fetch_add(1, Ordering::AcqRel);
         self.advance_generation();
         Ok(())
     }
@@ -930,6 +1017,152 @@ impl OpaEngine {
             &self.generation,
             &self.generation_tx,
         )
+    }
+
+    /// Return a guard for an established relay admitted by `input` in
+    /// `expected_generation`.
+    ///
+    /// Unlike [`Self::generation_guard`], the guard does not become stale when
+    /// a later generation admits the same relay identically (see
+    /// [`RelayAdmission`]): the relay moves to that generation and keeps its
+    /// connection. Any change to its admission, and fail-closed quarantine,
+    /// still makes the guard stale so the relay closes.
+    pub fn relay_generation_guard(
+        self: &Arc<Self>,
+        expected_generation: u64,
+        input: NetworkInput,
+    ) -> Result<PolicyGenerationGuard> {
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| miette::miette!("OPA engine lock poisoned"))?;
+        let generation = self.current_generation();
+        let guard = generation_guard_for(
+            expected_generation,
+            generation,
+            &self.generation,
+            &self.generation_tx,
+        )?;
+        Ok(with_readmission(
+            guard,
+            self.relay_readmission_locked(&mut engine, input, None)?,
+        ))
+    }
+
+    /// Clone an L7 evaluator for an established relay admitted by `input`.
+    ///
+    /// The evaluator follows readmission like
+    /// [`Self::relay_generation_guard`]; once readmitted, later requests are
+    /// evaluated against the new generation.
+    pub fn clone_engine_for_relay(
+        self: &Arc<Self>,
+        expected_generation: u64,
+        input: NetworkInput,
+    ) -> Result<TunnelPolicyEngine> {
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| miette::miette!("OPA engine lock poisoned"))?;
+        let generation = self.current_generation();
+        if generation != expected_generation {
+            return Err(miette::miette!(
+                "policy changed before L7 tunnel started [expected_generation:{expected_generation} current_generation:{generation}]"
+            ));
+        }
+        let tunnel_engine = Arc::new(Mutex::new(engine.clone()));
+        let readmission =
+            self.relay_readmission_locked(&mut engine, input, Some(Arc::clone(&tunnel_engine)))?;
+        let guard = generation_guard_for(
+            expected_generation,
+            generation,
+            &self.generation,
+            &self.generation_tx,
+        )?;
+        Ok(TunnelPolicyEngine::new(
+            with_readmission(guard, readmission),
+            self.middleware_runner()?,
+            self.websocket_assembly_budget(),
+            RegoTunnelEvaluator {
+                engine: tunnel_engine,
+            },
+        ))
+    }
+
+    fn relay_readmission_locked(
+        self: &Arc<Self>,
+        engine: &mut regorus::Engine,
+        input: NetworkInput,
+        tunnel_engine: Option<Arc<Mutex<regorus::Engine>>>,
+    ) -> Result<Option<OpaRelayReadmission>> {
+        Ok(self
+            .relay_admission_locked(engine, &input)?
+            .map(|admission| OpaRelayReadmission {
+                policy: Arc::clone(self),
+                input,
+                admission,
+                tunnel_engine,
+                revoked: Mutex::new(false),
+            }))
+    }
+
+    /// Evaluate the connection-level admission of a relay. Returns `None`
+    /// when the relay is not allowed, including during fail-closed quarantine.
+    fn relay_admission_locked(
+        &self,
+        engine: &mut regorus::Engine,
+        input: &NetworkInput,
+    ) -> Result<Option<RelayAdmission>> {
+        if self
+            .fail_closed_reason
+            .read()
+            .map_err(|_| miette::miette!("OPA fail-closed state lock poisoned"))?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        engine.set_input(regorus_input(network_input_json(input))?);
+        let authorization = engine
+            .eval_rule("data.openshell.sandbox.egress_authorization".into())
+            .map_err(|e| miette::miette!("{e}"))?;
+        if get_str(&authorization, "action").as_deref() != Some("allow") {
+            return Ok(None);
+        }
+        let credential_guards = engine
+            .eval_rule("data.openshell.sandbox.endpoint_credential_guards".into())
+            .map_err(|e| miette::miette!("{e}"))?;
+        let middlewares = engine
+            .eval_rule("data.openshell.sandbox.network_middlewares".into())
+            .map_err(|e| miette::miette!("{e}"))?;
+        Ok(Some(RelayAdmission {
+            authorization,
+            credential_guards,
+            middlewares,
+            middleware_epoch: self.middleware_epoch.load(Ordering::Acquire),
+        }))
+    }
+
+    /// Move a relay from `captured_generation` to the current generation when
+    /// the current policy admits it exactly as `admission` did. Returns the
+    /// generation and, if requested, a tunnel evaluator cloned from it.
+    fn readmit_relay(
+        &self,
+        input: &NetworkInput,
+        admission: &RelayAdmission,
+        captured_generation: u64,
+        clone_engine: bool,
+    ) -> Result<Option<(u64, Option<regorus::Engine>)>> {
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| miette::miette!("OPA engine lock poisoned"))?;
+        let generation = self.current_generation();
+        if generation == captured_generation {
+            return Ok(Some((generation, None)));
+        }
+        if self.relay_admission_locked(&mut engine, input)?.as_ref() != Some(admission) {
+            return Ok(None);
+        }
+        Ok(Some((generation, clone_engine.then(|| engine.clone()))))
     }
 
     /// Query static sandbox configuration from the OPA data module.
@@ -1159,9 +1392,19 @@ impl OpaEngine {
             self.middleware_runner()?,
             self.websocket_assembly_budget(),
             RegoTunnelEvaluator {
-                engine: Mutex::new(engine.clone()),
+                engine: Arc::new(Mutex::new(engine.clone())),
             },
         ))
+    }
+}
+
+fn with_readmission(
+    guard: PolicyGenerationGuard,
+    readmission: Option<OpaRelayReadmission>,
+) -> PolicyGenerationGuard {
+    match readmission {
+        Some(readmission) => guard.with_readmission(Arc::new(readmission)),
+        None => guard,
     }
 }
 

@@ -125,6 +125,34 @@ pub trait PolicyBackend: Send + Sync {
     fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()>;
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>>;
     fn tunnel_engine(&self, expected: u64) -> Result<TunnelPolicyEngine>;
+    /// A guard for an established relay that `input` was admitted as in
+    /// generation `expected`.
+    ///
+    /// A backend that can tell whether a later generation admits the relay
+    /// identically returns a guard that moves to that generation instead of
+    /// going stale, so the relay keeps its connection; any change to its
+    /// admission, and fail-closed quarantine, still make the guard stale. By
+    /// default it is [`Self::generation_guard`].
+    fn relay_generation_guard(
+        self: Arc<Self>,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<PolicyGenerationGuard> {
+        let _ = input;
+        self.generation_guard(expected)
+    }
+    /// The L7 evaluator of an established relay, following readmission as
+    /// [`Self::relay_generation_guard`]: once readmitted, later requests are
+    /// evaluated against the new generation. By default it is
+    /// [`Self::tunnel_engine`].
+    fn relay_tunnel_engine(
+        self: Arc<Self>,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<TunnelPolicyEngine> {
+        let _ = input;
+        self.tunnel_engine(expected)
+    }
     fn effective_filesystem(
         &self,
         policy: &SandboxPolicy,
@@ -177,6 +205,22 @@ impl PolicyEngine {
                     Some(operation.take().expect("backend invokes the callback once")(generation));
             })?;
         Ok(result)
+    }
+    /// See [`PolicyBackend::relay_generation_guard`].
+    pub fn relay_generation_guard(
+        &self,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<PolicyGenerationGuard> {
+        Arc::clone(&self.0).relay_generation_guard(expected, input)
+    }
+    /// See [`PolicyBackend::relay_tunnel_engine`].
+    pub fn relay_tunnel_engine(
+        &self,
+        expected: u64,
+        input: NetworkInput,
+    ) -> Result<TunnelPolicyEngine> {
+        Arc::clone(&self.0).relay_tunnel_engine(expected, input)
     }
     pub fn passthrough_middleware(&self) -> Result<PassthroughMiddleware<'_>> {
         Ok(self.0.passthrough_snapshot()?.map_or_else(

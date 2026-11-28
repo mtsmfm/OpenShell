@@ -354,6 +354,7 @@ pub struct EgressAuthorization {
 }
 
 /// Input for a network access policy evaluation.
+#[derive(Debug, Clone)]
 pub struct NetworkInput {
     pub host: String,
     pub port: u16,
@@ -368,11 +369,24 @@ pub struct NetworkInput {
 }
 
 /// Generation guard captured when an HTTP tunnel or request path starts.
+///
+/// Clones share the captured generation, so a relay readmitted to a newer
+/// generation through one clone is current through all of them.
 #[derive(Clone, Debug)]
 pub struct PolicyGenerationGuard {
-    captured_generation: u64,
+    captured_generation: Arc<AtomicU64>,
     current_generation: Arc<AtomicU64>,
     generation_rx: watch::Receiver<u64>,
+    readmission: Option<Arc<dyn RelayReadmission>>,
+}
+
+/// Lets an established relay follow a policy reload that does not change its
+/// admission (see `PolicyBackend::relay_generation_guard`).
+pub trait RelayReadmission: std::fmt::Debug + Send + Sync {
+    /// Moves `captured_generation` to the current generation when the current
+    /// policy admits the relay exactly as before. Returns false otherwise; the
+    /// relay then closes, and it is never readmitted again.
+    fn readmit(&self, captured_generation: &AtomicU64) -> bool;
 }
 
 /// Builds a [`PolicyGenerationGuard`] for any state holding a plain
@@ -398,23 +412,41 @@ pub fn generation_guard_for(
         ));
     }
     Ok(PolicyGenerationGuard {
-        captured_generation: current_generation_value,
+        captured_generation: Arc::new(AtomicU64::new(current_generation_value)),
         current_generation: Arc::clone(current_generation),
         generation_rx: generation_tx.subscribe(),
+        readmission: None,
     })
 }
 
 impl PolicyGenerationGuard {
+    /// This guard, made to try `readmission` before it reports a newer
+    /// generation as stale.
+    #[must_use]
+    pub fn with_readmission(mut self, readmission: Arc<dyn RelayReadmission>) -> Self {
+        self.readmission = Some(readmission);
+        self
+    }
+
     pub fn captured_generation(&self) -> u64 {
-        self.captured_generation
+        self.captured_generation.load(Ordering::Acquire)
     }
 
     pub fn current_generation(&self) -> u64 {
         self.current_generation.load(Ordering::Acquire)
     }
 
+    /// Whether the captured generation no longer applies.
+    ///
+    /// A guard with a readmission first tries to move the relay to the
+    /// current generation.
     pub fn is_stale(&self) -> bool {
-        self.current_generation() != self.captured_generation
+        if self.current_generation() == self.captured_generation() {
+            return false;
+        }
+        self.readmission
+            .as_ref()
+            .is_none_or(|readmission| !readmission.readmit(&self.captured_generation))
     }
 
     pub fn ensure_current(&self) -> Result<()> {
