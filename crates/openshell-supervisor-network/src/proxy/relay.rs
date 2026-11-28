@@ -357,7 +357,7 @@ async fn close_stale_http_relay(request: &L7EvalContext, guard: &PolicyGeneratio
 /// Whether to offer `h2` to the sandbox client (`l7::http2::should_offer_h2`).
 pub(super) fn offer_h2(
     route: Option<&L7RouteSnapshot>,
-    opa_engine: &OpaEngine,
+    network_engine: &PolicyEngine,
     request: &L7EvalContext,
 ) -> bool {
     let Some(route) = route else {
@@ -368,7 +368,7 @@ pub(super) fn offer_h2(
         request,
         route.configs.iter().map(|snapshot| &snapshot.config),
         || {
-            opa_engine
+            network_engine
                 .query_middleware_chain_with_generation(
                     &crate::l7::middleware::middleware_network_input(request),
                 )
