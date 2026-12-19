@@ -336,9 +336,9 @@ async fn admit(parts: &http::request::Parts, shared: &Shared<'_>) -> Result<Admi
         graphql: None,
         jsonrpc: None,
     };
-    let (allowed, reason) = evaluate_l7_request(shared.engine, ctx, &request_info)
+    let decision = evaluate_l7_request(shared.engine, ctx, &request_info)
         .map_err(|_| Refusal::Reset(Reason::REFUSED_STREAM))?;
-    let decision = match (allowed, config.enforcement) {
+    let decision_str = match (decision.allowed, config.enforcement) {
         (true, _) => "allow",
         (false, EnforcementMode::Audit) => "audit",
         (false, EnforcementMode::Enforce) => "deny",
@@ -347,18 +347,19 @@ async fn admit(parts: &http::request::Parts, shared: &Shared<'_>) -> Result<Admi
         ctx,
         &request_info.action,
         &redacted_target,
-        decision,
-        "l7",
-        &reason,
+        decision_str,
+        crate::l7::request_rule(&decision, "l7")
+            .with_policy_generation(shared.engine.captured_generation()),
+        &decision,
         None,
     );
-    if decision == "deny" {
+    if decision_str == "deny" {
         return Err(Refusal::Respond {
             status: StatusCode::FORBIDDEN,
             body: serde_json::json!({
                 "error": "policy_denied",
                 "policy": ctx.policy_name,
-                "detail": reason,
+                "detail": decision.reason,
             })
             .to_string(),
         });

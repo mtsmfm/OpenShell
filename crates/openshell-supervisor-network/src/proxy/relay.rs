@@ -441,7 +441,7 @@ where
                     &evaluator,
                     context.request,
                 ) => result,
-                () = close_stale_http_relay(context.request, &generation_guard) => Ok(())
+                () = close_stale_http_relay(context.request, context.engine, &generation_guard) => Ok(())
             }
         }
         PreparedHttpPolicy::Passthrough { .. } => {
