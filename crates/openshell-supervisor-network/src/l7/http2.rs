@@ -297,7 +297,7 @@ async fn admit(parts: &http::request::Parts, shared: &Shared<'_>) -> Result<Admi
     let config = if shared.configs.len() == 1 {
         &shared.configs[0]
     } else {
-        select_l7_config_for_path(shared.configs, &req.target).ok_or_else(|| {
+        select_l7_config_for_path(shared.configs, &req.action, &req.target).ok_or_else(|| {
             Refusal::json(
                 StatusCode::FORBIDDEN,
                 "policy_denied",

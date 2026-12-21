@@ -316,6 +316,16 @@ impl L7EndpointConfig {
         openshell_core::endpoint_path::path_specificity(&self.path)
     }
 
+    /// Whether a request with `method` can be routed to this endpoint. A
+    /// WebSocket endpoint takes only its upgrade (`GET`) and client messages
+    /// (`WEBSOCKET_TEXT`), so other requests on its path go to the most
+    /// specific endpoint of another protocol, such as a REST fallback.
+    pub fn routes_method(&self, method: &str) -> bool {
+        self.protocol != L7Protocol::Websocket
+            || method.eq_ignore_ascii_case("GET")
+            || method.eq_ignore_ascii_case("WEBSOCKET_TEXT")
+    }
+
     pub fn deny_uninspected_body_credentials(&self, has_resolver: bool) -> bool {
         !self.allow_uninspected_credentials && (self.provider_credentialed || has_resolver)
     }

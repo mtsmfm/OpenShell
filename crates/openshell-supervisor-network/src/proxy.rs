@@ -4520,11 +4520,14 @@ fn query_l7_route_snapshot(
 
 fn select_l7_config_for_path<'a>(
     configs: &'a [L7ConfigSnapshot],
+    method: &str,
     path: &str,
 ) -> Option<&'a L7ConfigSnapshot> {
     configs
         .iter()
-        .filter(|snapshot| snapshot.config.matches_path(path))
+        .filter(|snapshot| {
+            snapshot.config.routes_method(method) && snapshot.config.matches_path(path)
+        })
         .max_by_key(|snapshot| snapshot.config.path_specificity())
 }
 
@@ -6417,7 +6420,8 @@ async fn handle_forward_proxy_inner(
             .await?;
             return Ok(());
         };
-        let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
+        let Some(l7_config) = select_l7_config_for_path(&route.configs, method, &redacted_path)
+        else {
             correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_activity_simple(activity_tx, true, "l7_policy");
             respond(
@@ -14882,7 +14886,7 @@ network_policies:
             cmdline_paths: vec![],
         };
         let route = query_l7_route_snapshot(&decision, host, port).expect("L7 route should match");
-        let config = select_l7_config_for_path(&route.configs, path)
+        let config = select_l7_config_for_path(&route.configs, "GET", path)
             .expect("path-specific L7 config should match")
             .config
             .clone();
@@ -15367,12 +15371,12 @@ network_policies:
             },
         ];
 
-        let selected =
-            select_l7_config_for_path(&configs, "/graphql").expect("expected path-specific route");
+        let selected = select_l7_config_for_path(&configs, "POST", "/graphql")
+            .expect("expected path-specific route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Graphql);
 
-        let selected =
-            select_l7_config_for_path(&configs, "/repos/org/repo").expect("expected REST route");
+        let selected = select_l7_config_for_path(&configs, "GET", "/repos/org/repo")
+            .expect("expected REST route");
         assert_eq!(selected.config.protocol, crate::l7::L7Protocol::Rest);
     }
 
