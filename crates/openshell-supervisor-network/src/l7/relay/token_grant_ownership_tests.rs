@@ -1419,7 +1419,7 @@ fn body_protocol_context(
         .iter()
         .map(|config| crate::l7::parse_l7_config(config).expect("body endpoint config"))
         .collect::<Vec<_>>();
-    let config = select_l7_config_for_path(&configs, target)
+    let config = select_l7_config_for_path(&configs, "POST", target)
         .expect("selected body endpoint")
         .clone();
     let tunnel = engine

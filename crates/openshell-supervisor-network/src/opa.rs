@@ -72,7 +72,7 @@ fn new_regorus_engine() -> Result<regorus::Engine> {
     engine
         .add_extension(
             "openshell.selected_l7_protocol".into(),
-            2,
+            3,
             Box::new(|params: Vec<regorus::Value>| {
                 let configs = params[0]
                     .as_array()?
@@ -80,17 +80,16 @@ fn new_regorus_engine() -> Result<regorus::Engine> {
                     .filter_map(|value| from_rego::<EndpointConfig>(value, "endpoint config").ok())
                     .filter_map(|config| crate::l7::parse_l7_config(&config))
                     .collect::<Vec<_>>();
-                let path = params[1].as_string()?;
-                let protocol =
-                    crate::l7::relay::select_l7_config_for_path(&configs, path).map(|config| {
-                        match config.protocol {
-                            crate::l7::L7Protocol::Rest => "rest",
-                            crate::l7::L7Protocol::Websocket => "websocket",
-                            crate::l7::L7Protocol::Graphql => "graphql",
-                            crate::l7::L7Protocol::Sql => "sql",
-                            crate::l7::L7Protocol::JsonRpc => "json-rpc",
-                            crate::l7::L7Protocol::Mcp => "mcp",
-                        }
+                let method = params[1].as_string()?;
+                let path = params[2].as_string()?;
+                let protocol = crate::l7::relay::select_l7_config_for_path(&configs, method, path)
+                    .map(|config| match config.protocol {
+                        crate::l7::L7Protocol::Rest => "rest",
+                        crate::l7::L7Protocol::Websocket => "websocket",
+                        crate::l7::L7Protocol::Graphql => "graphql",
+                        crate::l7::L7Protocol::Sql => "sql",
+                        crate::l7::L7Protocol::JsonRpc => "json-rpc",
+                        crate::l7::L7Protocol::Mcp => "mcp",
                     });
                 Ok(protocol.map_or(regorus::Value::Undefined, regorus::Value::from))
             }),

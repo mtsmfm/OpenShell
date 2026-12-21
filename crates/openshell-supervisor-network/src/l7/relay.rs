@@ -1720,7 +1720,7 @@ where
                 return Ok(());
             }
         };
-        let Some(config) = select_l7_config_for_path(configs, &route_target) else {
+        let Some(config) = select_l7_config_for_path(configs, &req.action, &route_target) else {
             let reason = "no L7 endpoint path matched request";
             let no_route = L7Decision::deny(reason, Vec::new());
             correlation.record_rejection(403, HttpOutcome::Denied, None);
@@ -2290,9 +2290,14 @@ where
 
 pub(crate) fn select_l7_config_for_path<'a>(
     configs: &'a [L7EndpointConfig],
+    method: &str,
     path: &str,
 ) -> Option<&'a L7EndpointConfig> {
-    openshell_core::endpoint_path::select_most_specific(configs, path, |config| &config.path)
+    openshell_core::endpoint_path::select_most_specific(
+        configs.iter().filter(|config| config.routes_method(method)),
+        path,
+        |config| &config.path,
+    )
 }
 
 /// Firewall rule naming the connection's policy for an L7 record that no
@@ -10502,6 +10507,198 @@ network_policies:
         assert_websocket_endpoint_rejects_plain_http(true).await;
     }
 
+    /// A WebSocket endpoint on a path that a less specific REST endpoint also
+    /// covers, as for a client that falls back from the WebSocket to `POST`.
+    fn websocket_beside_rest_relay() -> (Vec<L7EndpointConfig>, TunnelPolicyEngine, L7EvalContext) {
+        let data = r"
+network_policies:
+  api:
+    name: api
+    endpoints:
+      - host: gateway.example.test
+        port: 443
+        path: /api/**
+        protocol: rest
+        access: read-write
+        enforcement: enforce
+      - host: gateway.example.test
+        port: 443
+        path: /api/responses
+        protocol: websocket
+        enforcement: enforce
+        rules:
+          - allow: { method: GET, path: /api/responses }
+          - allow: { method: WEBSOCKET_TEXT, path: /api/responses }
+    binaries:
+      - { path: /usr/bin/node }
+";
+        let engine = OpaEngine::from_strings(TEST_POLICY, data).unwrap();
+        let input = NetworkInput {
+            host: "gateway.example.test".into(),
+            port: 443,
+            binary_path: PathBuf::from("/usr/bin/node"),
+            binary_sha256: "unused".into(),
+            ancestors: vec![],
+            cmdline_paths: vec![],
+        };
+        let (endpoints, generation) = engine
+            .query_endpoint_configs_with_generation(&input)
+            .unwrap();
+        let configs: Vec<_> = endpoints
+            .iter()
+            .map(|endpoint| crate::l7::parse_l7_config(endpoint).unwrap())
+            .collect();
+        assert_eq!(configs.len(), 2);
+        let ctx = L7EvalContext {
+            host: "gateway.example.test".into(),
+            port: 443,
+            request_default_port: Some(443),
+            policy_name: "api".into(),
+            binary_path: "/usr/bin/node".into(),
+            ..Default::default()
+        };
+        (
+            configs,
+            engine.clone_engine_for_tunnel(generation).unwrap(),
+            ctx,
+        )
+    }
+
+    #[tokio::test]
+    async fn route_selected_post_on_websocket_path_goes_to_rest_endpoint() {
+        let (configs, tunnel_engine, ctx) = websocket_beside_rest_relay();
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(
+                &configs,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"POST /api/responses HTTP/1.1\r\nHost: gateway.example.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await
+        .unwrap();
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_http_headers(&mut upstream),
+        )
+        .await
+        .expect("the POST should reach the upstream under the REST endpoint");
+        assert!(
+            String::from_utf8_lossy(&forwarded).starts_with("POST /api/responses HTTP/1.1\r\n")
+        );
+        relay.abort();
+        let _ = relay.await;
+    }
+
+    #[tokio::test]
+    async fn route_selected_upgrade_beside_rest_endpoint_goes_to_websocket_endpoint() {
+        let (configs, tunnel_engine, ctx) = websocket_beside_rest_relay();
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(
+                &configs,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /api/responses HTTP/1.1\r\nHost: gateway.example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let forwarded = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_http_headers(&mut upstream),
+        )
+        .await
+        .expect("the upgrade should reach the upstream");
+        assert!(String::from_utf8_lossy(&forwarded).contains("Upgrade: websocket\r\n"));
+        upstream
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_http_headers(&mut app),
+        )
+        .await
+        .expect("the client should receive the 101");
+        assert!(String::from_utf8_lossy(&response).contains("101 Switching Protocols"));
+
+        app.write_all(&masked_text_frame(br#"{"type":"response.create"}"#))
+            .await
+            .unwrap();
+        let (_, text) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_text_frame(&mut upstream),
+        )
+        .await
+        .expect("the message should pass under the WEBSOCKET_TEXT rule")
+        .unwrap();
+        assert_eq!(text, r#"{"type":"response.create"}"#);
+        drop(app);
+        drop(upstream);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+    }
+
+    #[tokio::test]
+    async fn route_selected_plain_get_on_websocket_path_is_still_denied() {
+        // The REST endpoint allows GET, but a GET on the WebSocket path stays
+        // the WebSocket endpoint's, which refuses it without an upgrade.
+        let (configs, tunnel_engine, ctx) = websocket_beside_rest_relay();
+        let (mut app, mut relay_client) = tokio::io::duplex(8192);
+        let (mut relay_upstream, mut upstream) = tokio::io::duplex(8192);
+        let relay = tokio::spawn(async move {
+            relay_with_route_selection(
+                &configs,
+                tunnel_engine,
+                &mut relay_client,
+                &mut relay_upstream,
+                &ctx,
+            )
+            .await
+        });
+
+        app.write_all(
+            b"GET /api/responses HTTP/1.1\r\nHost: gateway.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_http_headers(&mut app),
+        )
+        .await
+        .expect("the denial should reach the client");
+        assert!(String::from_utf8_lossy(&response).contains("403 Forbidden"));
+        let mut upstream_bytes = [0u8; 16];
+        assert!(matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                upstream.read(&mut upstream_bytes)
+            )
+            .await,
+            Err(_) | Ok(Ok(0))
+        ));
+        drop(app);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), relay).await;
+    }
+
     #[tokio::test]
     async fn passthrough_relay_injects_token_grant_authorization_header() {
         let (generation_guard, ctx, fixture) =
@@ -11521,7 +11718,9 @@ network_policies:
         assert_eq!(configs.len(), 2);
         if denied {
             assert_eq!(
-                select_l7_config_for_path(&configs, path).unwrap().path,
+                select_l7_config_for_path(&configs, method, path)
+                    .unwrap()
+                    .path,
                 selector
             );
         }

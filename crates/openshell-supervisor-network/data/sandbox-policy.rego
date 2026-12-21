@@ -239,7 +239,7 @@ _policy_allowed_l7_endpoints(policy) := [ep |
 # endpoint can contribute an allow only when it uses the selected protocol;
 # all matching endpoints of that protocol retain additive allow semantics.
 # The native selector shares config parsing and path ranking with Rust.
-_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "path", ""))
+_selected_l7_request_protocol := openshell.selected_l7_protocol(_matching_endpoint_configs, object.get(input.request, "method", ""), object.get(input.request, "path", ""))
 
 endpoint_uses_selected_request_protocol(endpoint) if {
 	object.get(input.request, "command", "") == ""
